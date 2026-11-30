@@ -1,82 +1,108 @@
 package hypixel
 
 import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"io"
+	"maps"
 	"net/http"
-)
-
-type (
-	PreRequestHook func(request Request) (Response, error)
-	Callback       func(request Request, response Response, err error) (Response, error)
+	"net/url"
 )
 
 type Client struct {
-	baseURL        string
-	apiKey         string
-	httpClient     *http.Client
-	rate           *RateLimit
-	preRequestHook PreRequestHook
-	callBack       Callback
+	BaseURL        string
+	APIKey         string
+	HTTPClient     *http.Client
+	RateLimit      *RateLimit
+	PreRequestHook func(req *http.Request) (Response, error)
+	Callback       func(req *http.Request, resp Response, err error) (Response, error)
 }
 
-// https://api.hypixel.net/
-func NewClient(key string, rate *RateLimit) *Client {
-	return &Client{
-		baseURL:    "https://api.hypixel.net/v2/",
-		apiKey:     key,
-		httpClient: http.DefaultClient,
-		rate:       rate,
-	}
+func NewClient(apiKey string) *Client {
+	return &Client{APIKey: apiKey, RateLimit: &RateLimit{}}
 }
 
-func (c *Client) GetBaseURL() string {
-	return c.baseURL
-}
-
-func (c *Client) GetAPIKey() string {
-	return c.apiKey
-}
-
-func (c *Client) GetHTTPClient() *http.Client {
-	return c.httpClient
-}
-
-func (c *Client) GetRate() *RateLimit {
-	return c.rate
-}
-
-func (c *Client) SetBaseURL(url string) {
-	c.baseURL = url
-}
-
-func (c *Client) SetHTTPClient(client *http.Client) {
-	c.httpClient = client
-}
-
-func (c *Client) SetAPIKey(key string) {
-	c.apiKey = key
-}
-
-func (c *Client) SetRate(rate *RateLimit) {
-	c.rate = rate
-}
-
-func (c *Client) SetPreRequestHook(beforeSend PreRequestHook) {
-	c.preRequestHook = beforeSend
-}
-
-func (c *Client) SetCallback(callBack Callback) {
-	c.callBack = callBack
-}
-
-func (c *Client) authHeader(header ...http.Header) http.Header {
-	var h http.Header
-	if len(header) == 0 {
-		h = http.Header{}
-	} else {
-		h = header[0]
+func (c *Client) Get(ctx context.Context, r Request) (resp Response, err error) {
+	u, err := url.Parse(cmp.Or(c.BaseURL, "https://api.hypixel.net/v2/"))
+	if err != nil {
+		return Response{}, err
 	}
 
-	h.Set("Api-Key", c.apiKey)
+	u = u.JoinPath(r.Path)
+	q := u.Query()
 
-	return h
+	for k, vs := range r.Query {
+		for _, v := range vs {
+			if v != "" {
+				q.Add(k, v)
+			}
+		}
+	}
+
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return Response{}, err
+	}
+
+	maps.Copy(req.Header, r.Header)
+
+	var limit *RateLimit
+
+	if r.Auth {
+		req.Header.Set("Api-Key", c.APIKey)
+
+		limit = c.RateLimit
+	}
+
+	if c.PreRequestHook != nil {
+		if resp, err = c.PreRequestHook(req); err != nil || resp.Status != 0 {
+			return resp, err
+		}
+	}
+
+	if c.Callback != nil {
+		defer func() { resp, err = c.Callback(req, resp, err) }()
+	}
+
+	if err = limit.wait(ctx); err != nil {
+		return Response{}, err
+	}
+
+	res, err := cmp.Or(c.HTTPClient, http.DefaultClient).Do(req)
+	if err != nil {
+		return Response{}, err
+	}
+
+	defer func() { _ = res.Body.Close() }()
+
+	limit.update(res.Header, res.StatusCode)
+
+	resp = Response{Header: res.Header, Status: res.StatusCode}
+	resp.Content, err = io.ReadAll(res.Body)
+
+	return resp, err
+}
+
+type Request struct {
+	Path   string
+	Query  url.Values
+	Header http.Header
+	Auth   bool
+}
+
+type Response struct {
+	Header  http.Header
+	Status  int
+	Content []byte
+}
+
+func (r Response) Decode[T any]() (T, error) {
+	var v T
+
+	err := json.Unmarshal(r.Content, &v)
+
+	return v, err
 }

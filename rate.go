@@ -1,138 +1,103 @@
 package hypixel
 
 import (
-	"math"
+	"cmp"
+	"context"
 	"net/http"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 type RateLimit struct {
-	remaining atomic.Int32
-	limit     atomic.Int32
-	resetAt   atomic.Value
 	mu        sync.Mutex
-	waitCh    chan struct{}
+	limit     int
+	remaining int
+	resetAt   time.Time
 }
 
-func NewRateLimit() *RateLimit {
-	r := &RateLimit{}
-	r.remaining.Store(-1)
-	r.limit.Store(-1)
-	r.resetAt.Store(time.Time{})
+func (r *RateLimit) Limit() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-	return r
+	return r.limit
 }
 
-func (r *RateLimit) Reset() {
-	r.remaining.Store(-1)
-	r.limit.Store(-1)
-	r.resetAt.Store(time.Time{})
+func (r *RateLimit) Remaining() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.remaining
 }
 
-func (r *RateLimit) GetRemaining() int32 {
-	return r.remaining.Load()
-}
+func (r *RateLimit) ResetAt() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-func (r *RateLimit) GetLimit() int32 {
-	return r.limit.Load()
-}
-
-func (r *RateLimit) GetResetAt() time.Time {
-	if val, ok := r.resetAt.Load().(time.Time); ok {
-		return val
-	}
-
-	return time.Time{}
+	return r.resetAt
 }
 
 func (r *RateLimit) String() string {
-	return strconv.Itoa(int(r.remaining.Load())) + " remaining until " + r.GetResetAt().Format(time.RFC3339)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return strconv.Itoa(r.remaining) + " remaining until " + r.resetAt.Format(time.RFC3339)
 }
 
-func (r *RateLimit) waitIfNeeded() {
-	for {
-		r.mu.Lock()
-		reset := r.GetResetAt()
-
-		if r.remaining.Load() > 0 || reset.IsZero() || time.Now().After(reset) {
-			r.mu.Unlock()
-
-			return
-		}
-
-		if r.waitCh == nil {
-			ch := make(chan struct{})
-
-			r.waitCh = ch
-			go func(ch chan struct{}, reset time.Time) {
-				sleep := time.Until(reset)
-				if sleep > 5*time.Minute {
-					sleep = 5 * time.Minute
-				}
-
-				time.Sleep(sleep)
-				r.mu.Lock()
-				close(ch)
-
-				r.waitCh = nil
-				r.mu.Unlock()
-			}(ch, reset)
-		}
-
-		ch := r.waitCh
-		r.mu.Unlock()
-
-		<-ch
-	}
-}
-
-func (r *RateLimit) updateFromResponse(resp *http.Response) error {
-	if limitStr := resp.Header.Get("Ratelimit-Limit"); limitStr != "" {
-		lim, err := strconv.Atoi(limitStr)
-		if err != nil {
-			return err
-		}
-
-		if lim > 0 && lim <= math.MaxInt32 {
-			r.limit.Store(int32(lim)) //nolint:gosec // bounded to MaxInt32 above
-		}
-	}
-
-	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
-		if secs, err := strconv.Atoi(retryAfter); err == nil {
-			r.resetAt.Store(time.Now().Add(time.Duration(secs) * time.Second))
-		} else if t, err := http.ParseTime(retryAfter); err == nil {
-			r.resetAt.Store(t)
-		}
-	} else if resetStr := resp.Header.Get("Ratelimit-Reset"); resetStr != "" {
-		secs, err := strconv.Atoi(resetStr)
-		if err != nil {
-			return err
-		}
-
-		r.resetAt.Store(time.Now().Add(time.Duration(secs) * time.Second))
-	} else if resp.StatusCode == http.StatusTooManyRequests {
-		r.resetAt.Store(time.Now().Add(time.Second))
-	}
-
-	remStr := resp.Header.Get("Ratelimit-Remaining")
-	if remStr == "" {
+func (r *RateLimit) wait(ctx context.Context) error {
+	if r == nil {
 		return nil
 	}
 
-	rem, err := strconv.Atoi(remStr)
-	if err != nil {
-		return err
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		r.mu.Lock()
+
+		d := time.Until(r.resetAt)
+		if r.remaining > 0 {
+			r.remaining, d = r.remaining-1, 0
+		}
+
+		r.mu.Unlock()
+
+		if d <= 0 {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(d):
+		}
+	}
+}
+
+func (r *RateLimit) update(h http.Header, status int) {
+	if r == nil {
+		return
 	}
 
-	if rem >= 0 && rem <= math.MaxInt32 {
-		r.remaining.Store(int32(rem)) //nolint:gosec // bounded to MaxInt32 above
-	} else {
-		r.remaining.Store(-1)
+	now := time.Now()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if n, err := strconv.Atoi(h.Get("Ratelimit-Limit")); err == nil {
+		r.limit = n
 	}
 
-	return nil
+	if n, err := strconv.Atoi(h.Get("Ratelimit-Remaining")); err == nil {
+		r.remaining = max(n, 0)
+	}
+
+	retryAfter := h.Get("Retry-After")
+	if secs, err := strconv.Atoi(cmp.Or(retryAfter, h.Get("Ratelimit-Reset"))); err == nil {
+		r.resetAt = now.Add(time.Duration(secs) * time.Second)
+	} else if t, err := http.ParseTime(retryAfter); err == nil {
+		r.resetAt = t
+	} else if status == http.StatusTooManyRequests {
+		r.resetAt = now.Add(time.Second)
+	}
 }

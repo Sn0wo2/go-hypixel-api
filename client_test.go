@@ -2,107 +2,22 @@ package hypixel
 
 import (
 	"net/http"
+	"net/url"
 	"testing"
 )
 
 func TestNewClient(t *testing.T) {
 	t.Parallel()
 
-	apiKey := "test-api-key"
-	rateLimit := &RateLimit{}
+	client := NewClient("test-api-key")
 
-	client := NewClient(apiKey, rateLimit)
-
-	if client.apiKey != apiKey {
-		t.Errorf("Expected API key %s, got %s", apiKey, client.apiKey)
+	if client.APIKey != "test-api-key" {
+		t.Errorf("Expected API key %s, got %s", "test-api-key", client.APIKey)
 	}
 
-	if client.baseURL != "https://api.hypixel.net/v2/" {
-		t.Errorf("Expected base URL %s, got %s", "https://api.hypixel.net/v2/", client.baseURL)
+	if client.RateLimit == nil {
+		t.Error("rate limit not set")
 	}
-
-	if client.httpClient != http.DefaultClient {
-		t.Error("Expected default HTTP client")
-	}
-
-	if client.rate != rateLimit {
-		t.Error("rate limit not set correctly")
-	}
-}
-
-func TestGetters(t *testing.T) {
-	t.Parallel()
-
-	customHTTP := &http.Client{}
-	client := &Client{
-		baseURL:    "https://custom.url/",
-		apiKey:     "custom-key",
-		httpClient: customHTTP,
-		rate:       &RateLimit{},
-	}
-
-	t.Run("GetBaseURL", func(t *testing.T) {
-		t.Parallel()
-
-		if got := client.GetBaseURL(); got != "https://custom.url/" {
-			t.Errorf("GetBaseURL() = %v, want %v", got, "https://custom.url/")
-		}
-	})
-
-	t.Run("GetAPIKey", func(t *testing.T) {
-		t.Parallel()
-
-		if got := client.GetAPIKey(); got != "custom-key" {
-			t.Errorf("GetAPIKey() = %v, want %v", got, "custom-key")
-		}
-	})
-
-	t.Run("GetHTTPClient", func(t *testing.T) {
-		t.Parallel()
-
-		if got := client.GetHTTPClient(); got != customHTTP {
-			t.Errorf("GetHTTPClient() = %v, want %v", got, customHTTP)
-		}
-	})
-}
-
-func TestSetters(t *testing.T) {
-	t.Parallel()
-
-	client := NewClient("initial-key", &RateLimit{})
-
-	t.Run("SetBaseURL", func(t *testing.T) {
-		t.Parallel()
-
-		newURL := "https://new.url/"
-		client.SetBaseURL(newURL)
-
-		if client.baseURL != newURL {
-			t.Errorf("SetBaseURL() failed, got %v, want %v", client.baseURL, newURL)
-		}
-	})
-
-	t.Run("SetAPIKey", func(t *testing.T) {
-		t.Parallel()
-
-		newKey := "new-key"
-		client.SetAPIKey(newKey)
-
-		if client.apiKey != newKey {
-			t.Errorf("SetAPIKey() failed, got %v, want %v", client.apiKey, newKey)
-		}
-	})
-
-	t.Run("SetHTTPClient", func(t *testing.T) {
-		t.Parallel()
-
-		newClient := &http.Client{}
-		client.SetHTTPClient(newClient)
-
-		if client.httpClient != newClient {
-			t.Errorf("SetHTTPClient() failed, got %v, want %v", client.httpClient, newClient)
-		}
-	})
 }
 
 func TestClient_Get_URLBuilding(t *testing.T) {
@@ -112,8 +27,14 @@ func TestClient_Get_URLBuilding(t *testing.T) {
 		name     string
 		baseURL  string
 		path     string
+		query    url.Values
 		expected string
 	}{
+		{
+			name:     "default baseURL",
+			path:     "skyblock/auctions",
+			expected: "https://api.hypixel.net/v2/skyblock/auctions",
+		},
 		{
 			name:     "baseURL with trailing slash",
 			baseURL:  "https://api.hypixel.net/v2/",
@@ -130,7 +51,7 @@ func TestClient_Get_URLBuilding(t *testing.T) {
 			name:     "empty path",
 			baseURL:  "https://api.hypixel.net/v2/",
 			path:     "",
-			expected: "https://api.hypixel.net/v2/",
+			expected: "https://api.hypixel.net/v2",
 		},
 		{
 			name:     "path with leading slash",
@@ -138,24 +59,31 @@ func TestClient_Get_URLBuilding(t *testing.T) {
 			path:     "/skyblock/auctions",
 			expected: "https://api.hypixel.net/v2/skyblock/auctions",
 		},
+		{
+			name:     "query skips empty values",
+			baseURL:  "https://example.com/v1",
+			path:     "guild",
+			query:    url.Values{"id": {""}, "name": {"value2"}},
+			expected: "https://example.com/v1/guild?name=value2",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			client := NewClient("test-key", nil)
-			client.SetBaseURL(tt.baseURL)
-
 			var gotURL string
 
-			client.SetPreRequestHook(func(r Request) (Response, error) {
-				gotURL = r.URL
+			client := &Client{
+				BaseURL: tt.baseURL,
+				PreRequestHook: func(req *http.Request) (Response, error) {
+					gotURL = req.URL.String()
 
-				return Response{Status: http.StatusOK}, nil
-			})
+					return Response{Status: http.StatusOK}, nil
+				},
+			}
 
-			if _, err := client.Get(Request{Path: tt.path}); err != nil {
+			if _, err := client.Get(t.Context(), Request{Path: tt.path, Query: tt.query}); err != nil {
 				t.Fatalf("Get() returned unexpected error: %v", err)
 			}
 
@@ -163,5 +91,64 @@ func TestClient_Get_URLBuilding(t *testing.T) {
 				t.Errorf("Get() built URL = %v, want %v", gotURL, tt.expected)
 			}
 		})
+	}
+}
+
+func TestClient_Authentication(t *testing.T) {
+	t.Parallel()
+
+	var h http.Header
+
+	c := &Client{
+		APIKey: "test1",
+		PreRequestHook: func(req *http.Request) (Response, error) {
+			h = req.Header
+
+			return Response{Status: http.StatusOK}, nil
+		},
+	}
+
+	if _, err := c.Get(t.Context(), Request{Header: http.Header{"Head": {"value1"}}, Auth: true}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if h.Get("Api-Key") != "test1" {
+		t.Errorf("expected 'test1', got %s", h.Get("Api-Key"))
+	}
+
+	if h.Get("Head") != "value1" {
+		t.Errorf("expected 'value1', got %s", h.Get("Head"))
+	}
+}
+
+type sampleData struct {
+	Success bool   `json:"success"`
+	Name    string `json:"name"`
+	Count   int    `json:"count"`
+}
+
+func TestResponse_Decode(t *testing.T) {
+	t.Parallel()
+
+	resp := Response{
+		Status:  http.StatusOK,
+		Content: []byte(`{"success":true,"name":"Hypixel","count":42}`),
+	}
+
+	data, err := resp.Decode[sampleData]()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !data.Success || data.Name != "Hypixel" || data.Count != 42 {
+		t.Errorf("unexpected decoded data: %+v", data)
+	}
+
+	badResp := Response{
+		Status:  http.StatusOK,
+		Content: []byte(`{invalid json`),
+	}
+	if _, err := badResp.Decode[sampleData](); err == nil {
+		t.Error("expected error for invalid json, got nil")
 	}
 }
